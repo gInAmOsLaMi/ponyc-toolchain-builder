@@ -29,6 +29,26 @@
 
 set -euo pipefail
 
+# ==============================================================================
+# 0B. INTERRUPT HANDLING
+# ==============================================================================
+# Background commands started by a non-interactive shell inherit SIGINT as
+# ignored, so Ctrl+C alone would leave cmake/make running. Start each build in
+# its own process group (set -m) and kill that group from the trap.
+BUILD_CHILD_PID=""
+on_interrupt() {
+    trap - INT TERM
+    printf '\nInterrupted - stopping the build...\n' >&2
+    if [ -n "${BUILD_CHILD_PID}" ]; then
+        kill -TERM "-${BUILD_CHILD_PID}" 2>/dev/null \
+            || kill -TERM "${BUILD_CHILD_PID}" 2>/dev/null || true
+        sleep 0.5
+        kill -KILL "-${BUILD_CHILD_PID}" 2>/dev/null || true
+    fi
+    exit 130
+}
+trap on_interrupt INT TERM
+
 # Run clock (used by the completion summary).
 TOTAL_START="${SECONDS}"
 STAGE_LABELS=()
@@ -319,7 +339,7 @@ print_footer() {
             "${C_CYAN}" "${C_RESET}" "ponyc" "${C_GRAY}" "${PREFIX_BASE}" "${C_RESET}" \
             "${C_DIM}" "${C_RESET}"
         printf '  %s•%s %-12s %s%s/ponyc/bin/%s%s\n' \
-            "${C_CYAN}" "${C_RESET}" "tools" "${C_GRAY}" "${PREFIX_BASE}" "pony-lsp, pony-lint, pony-doc" "${C_RESET}"
+            "${C_CYAN}" "${C_RESET}" "tools" "${C_GRAY}" "${PREFIX_BASE}" "pony-lsp, pony-lint, pony-doc, pony-dep, pony-agent-server, pony-mutate" "${C_RESET}"
     fi
     if [ -n "${BIN_DIR}" ]; then
         printf '  %s↳ symlinks in %s%s\n' "${C_GRAY}" "${BIN_DIR}" "${C_RESET}"
@@ -554,13 +574,16 @@ run_with_progress() {
     draw_progress "${label}" 0 "0s" "${SPINNER[0]}" ""
 
     set +e
+    set -m
     "$@" >"${log_file}" 2>&1 &
     local cmd_pid=$!
+    BUILD_CHILD_PID="${cmd_pid}"
+    set +m
 
     while kill -0 "${cmd_pid}" 2>/dev/null; do
         local latest
         latest="$(poll_progress "${log_file}")"
-        if [ -n "${latest}" ] && [ "${latest}" -ge "${pct}" ] && [ "${latest}" -le 100 ]; then
+        if [ -n "${latest}" ] && [ "${latest}" -le 100 ]; then
             pct="${latest}"
         fi
 
@@ -596,6 +619,7 @@ run_with_progress() {
     done
 
     wait "${cmd_pid}"
+    BUILD_CHILD_PID=""
     local exit_code=$?
     set -e
 
@@ -1064,7 +1088,7 @@ prompt_build_selection() {
     }
 
     print_section "Select Toolchains to Build"
-    printf '   %s1%s  %sFull Suite%s  %s(ponyc-asan + ponyc-tsan + ponyc + tools)%s  %s[default]%s\n' \
+    printf '   %s1%s  %sFull Suite%s  %s(ponyc-asan + ponyc-tsan + ponyc + 6 tools)%s  %s[default]%s\n' \
         "${C_GREEN}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}" "${C_GRAY}" "${C_RESET}" "${C_DIM}" "${C_RESET}"
     printf '   %s2%s  %sCustom Selection%s  %s(choose individual toolchains & instrumentation)%s\n' \
         "${C_CYAN}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}" "${C_GRAY}" "${C_RESET}"
@@ -1136,40 +1160,59 @@ fi
 # Verify LLVMConfig.cmake actually exists; clean partial build/libs if interrupted.
 # ==============================================================================
 if [ ! -f "build/libs/lib/cmake/llvm/LLVMConfig.cmake" ]; then
-    if [ -d "build/libs" ] || [ -d "build/build_libs" ]; then
-        run_with_progress "Cleaning incomplete LLVM cache" \
-            rm -rf build/libs build/build_libs
-    fi
-
-    # The incomplete libs cache was removed just above, so this is always a
-    # fresh configure: choose the fast generator and, when possible, compile
-    # the vendored LLVM through ccache masquerade wrappers.
-    LIBS_ENV=( "CMAKE_GENERATOR=${GENERATOR_NAME}" )
     LIBS_CCACHE_ARGS=()
-    _libs_cc=clang
-    _libs_cxx=clang++
-    if [ "${USE_GCC_TOOLCHAIN}" -eq 1 ]; then
-        _libs_cc=gcc
-        _libs_cxx=g++
-    fi
-    _has_compiler_override=0
-    for _arg in "${LIBS_CMAKE_ARGS[@]}"; do
-        case "${_arg}" in
-            -DCMAKE_C_COMPILER=*|-DCMAKE_CXX_COMPILER=*) _has_compiler_override=1 ;;
-        esac
-    done
-    if [ "${_has_compiler_override}" -eq 0 ] && [ -n "${CCACHE_MASQ}" ] \
-       && [ -x "${CCACHE_MASQ}/${_libs_cc}" ] && [ -x "${CCACHE_MASQ}/${_libs_cxx}" ]; then
-        LIBS_CCACHE_ARGS=(
-            "-DCMAKE_C_COMPILER=${CCACHE_MASQ}/${_libs_cc}"
-            "-DCMAKE_CXX_COMPILER=${CCACHE_MASQ}/${_libs_cxx}"
-        )
-    fi
+    LIBS_GENERATOR="${GENERATOR_NAME}"
 
-    run_with_progress "[1/13] Building vendored LLVM" \
-        --install-label "[2/13] Installing vendored LLVM" \
-        env "${LIBS_ENV[@]}" cmake -DJOBS="${JOBS}" \
-            "${LIBS_CMAKE_ARGS[@]}" "${LIBS_CCACHE_ARGS[@]}" -P lib/build-libs.cmake
+    if [ -f "build/build_libs/CMakeCache.txt" ]; then
+        # Resume the existing build tree: an interrupted LLVM build can hold
+        # hours of compiled objects. Keep its original generator/compiler;
+        # CMake rejects changing them and ccache wrappers must not be injected
+        # into an existing cache.
+        LIBS_GENERATOR="$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' build/build_libs/CMakeCache.txt | head -n 1)"
+        [ -n "${LIBS_GENERATOR}" ] || LIBS_GENERATOR="${GENERATOR_NAME}"
+        printf 'Resuming existing vendored LLVM build (%s)...\n' "${LIBS_GENERATOR}"
+    else
+        if [ -d "build/libs" ] || [ -d "build/build_libs" ]; then
+            run_with_progress "Cleaning incomplete LLVM cache" \
+                rm -rf build/libs build/build_libs
+        fi
+        # Fresh configure: inject ccache masquerade compilers when possible.
+        _libs_cc=clang
+        _libs_cxx=clang++
+        if [ "${USE_GCC_TOOLCHAIN}" -eq 1 ]; then
+            _libs_cc=gcc
+            _libs_cxx=g++
+        fi
+        _has_compiler_override=0
+        for _arg in "${LIBS_CMAKE_ARGS[@]}"; do
+            case "${_arg}" in
+                -DCMAKE_C_COMPILER=*|-DCMAKE_CXX_COMPILER=*) _has_compiler_override=1 ;;
+            esac
+        done
+        if [ "${_has_compiler_override}" -eq 0 ] && [ -n "${CCACHE_MASQ}" ] \
+           && [ -x "${CCACHE_MASQ}/${_libs_cc}" ] && [ -x "${CCACHE_MASQ}/${_libs_cxx}" ]; then
+            LIBS_CCACHE_ARGS=(
+                "-DCMAKE_C_COMPILER=${CCACHE_MASQ}/${_libs_cc}"
+                "-DCMAKE_CXX_COMPILER=${CCACHE_MASQ}/${_libs_cxx}"
+            )
+        fi
+    fi
+    LIBS_ENV=( "CMAKE_GENERATOR=${LIBS_GENERATOR}" )
+
+    LIBS_CMD=(
+        env "${LIBS_ENV[@]}" cmake -DJOBS="${JOBS}"
+        "${LIBS_CMAKE_ARGS[@]}" "${LIBS_CCACHE_ARGS[@]}" -P lib/build-libs.cmake
+    )
+    if [ "${LIBS_GENERATOR}" = "Ninja" ]; then
+        run_with_progress "[1/13] Building vendored LLVM" \
+            --install-label "[2/13] Installing vendored LLVM" \
+            "${LIBS_CMD[@]}"
+    else
+        # Make percentages are per directory, so the real install phase cannot
+        # be detected reliably from the log; use one combined stage.
+        run_with_progress "[1/13] Vendored LLVM (build+install)" \
+            "${LIBS_CMD[@]}"
+    fi
 else
     print_completed "[1/13] Building vendored LLVM" "cached"
     record_stage "[1/13] Building vendored LLVM" "cached" "0s"
@@ -1322,12 +1365,12 @@ if [ "${BUILD_RELEASE}" -eq 1 ]; then
             cmake --build "${RELEASE_BUILD_DIR}" "${release_core_args[@]}" --parallel "${JOBS}"
 
     if [ "${#release_tool_args[@]}" -gt 0 ]; then
-        run_with_progress "[11/13] Compiling pony-lsp/lint/doc" \
+        run_with_progress "[11/13] Compiling self-hosted tools (6)" \
             env "${RELEASE_BUILD_ENV[@]}" \
                 cmake --build "${RELEASE_BUILD_DIR}" "${release_tool_args[@]}" --parallel "${JOBS}"
     else
-        print_completed "[11/13] Compiling pony-lsp/lint/doc" "built with ALL"
-        record_stage "[11/13] Compiling pony-lsp/lint/doc" "OK" "0s"
+        print_completed "[11/13] Compiling self-hosted tools (6)" "built with ALL"
+        record_stage "[11/13] Compiling self-hosted tools (6)" "OK" "0s"
     fi
 
     if [ "${RUN_TESTS}" = "1" ]; then
@@ -1336,13 +1379,13 @@ if [ "${BUILD_RELEASE}" -eq 1 ]; then
                 ctest --test-dir "${RELEASE_BUILD_DIR}" -L ci-core --output-on-failure
     fi
 
-    cleanup_previous_install "ponyc" "ponyc" "pony-lsp" "pony-lint" "pony-doc"
+    cleanup_previous_install "ponyc" "ponyc" "pony-lsp" "pony-lint" "pony-doc" "pony-dep" "pony-agent-server" "pony-mutate"
     run_with_progress "[12/13] Installing ponyc & tools" \
         ${SUDO} cmake --install "${RELEASE_BUILD_DIR}" --prefix "${PREFIX_BASE}/ponyc"
 
     if [ -n "${BIN_DIR}" ]; then
         run_with_progress "[13/13] Symlinking binaries" \
-            bash -c "${SUDO} mkdir -p '${BIN_DIR}' && for tool in ponyc pony-lsp pony-lint pony-doc; do if [ -x '${PREFIX_BASE}/ponyc/bin/'\"\${tool}\" ]; then ${SUDO} ln -sf '${PREFIX_BASE}/ponyc/bin/'\"\${tool}\" '${BIN_DIR}/'\"\${tool}\"; fi; done"
+            bash -c "${SUDO} mkdir -p '${BIN_DIR}' && for tool in ponyc pony-lsp pony-lint pony-doc pony-dep pony-agent-server pony-mutate; do if [ -x '${PREFIX_BASE}/ponyc/bin/'\"\${tool}\" ]; then ${SUDO} ln -sf '${PREFIX_BASE}/ponyc/bin/'\"\${tool}\" '${BIN_DIR}/'\"\${tool}\"; fi; done"
     else
         print_skipped "[13/13] Symlinking binaries" "BIN_DIR is empty"
     fi
