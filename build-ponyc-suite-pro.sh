@@ -13,7 +13,7 @@
 #   - FreeBSD, OpenBSD (doas), DragonFly BSD (gcc13)
 #   - macOS (Intel & Apple Silicon)
 #
-# Speed knobs (all optional):
+# Speed & instrumentation knobs (all optional):
 #   USE_NINJA=auto|1|0        use Ninja instead of Make when installed (default auto)
 #   USE_CCACHE=auto|1|0       compile ponyc with ccache when installed (default auto)
 #   USE_LLD=auto|1|0          link ponyc with lld on Linux (default auto)
@@ -21,6 +21,9 @@
 #                             skipping unit-test/benchmark executables
 #                             (auto = on, off when RUN_TESTS=1). If a future
 #                             ponyc adds install artifacts, set this to 0.
+#   ENABLE_EXTRA_INSTRUMENTATION=0|1
+#                             opt into systematic_testing & runtimestats on
+#                             sanitizer builds (default 0; 1 disables ASIO)
 #   CLEAN_BUILD=0|1           wipe each toolchain build dir first (default 0)
 #   KEEP_LOGS=0|1             keep successful stage logs under build/logs
 #   LOG_TAIL_LINES=200        failure-log lines to print (0 = whole log)
@@ -339,7 +342,7 @@ print_footer() {
             "${C_CYAN}" "${C_RESET}" "ponyc" "${C_GRAY}" "${PREFIX_BASE}" "${C_RESET}" \
             "${C_DIM}" "${C_RESET}"
         printf '  %s•%s %-12s %s%s/ponyc/bin/%s%s\n' \
-            "${C_CYAN}" "${C_RESET}" "tools" "${C_GRAY}" "${PREFIX_BASE}" "pony-lsp, pony-lint, pony-doc, pony-dep, pony-agent-server, pony-mutate" "${C_RESET}"
+            "${C_CYAN}" "${C_RESET}" "tools" "${C_GRAY}" "${PREFIX_BASE}" "pony-lsp, pony-lint, pony-doc" "${C_RESET}"
     fi
     if [ -n "${BIN_DIR}" ]; then
         printf '  %s↳ symlinks in %s%s\n' "${C_GRAY}" "${BIN_DIR}" "${C_RESET}"
@@ -908,19 +911,23 @@ if [ "${RUN_TESTS}" = "1" ] && [ -x ".ci-scripts/test-debugger.sh" ]; then
     fi
 fi
 
-COMMON_INSTRUMENT_USES="undefined_behavior_sanitizer,coverage,systematic_testing,runtimestats,runtimestats_messages,reach_instrument"
+ENABLE_EXTRA_INSTRUMENTATION="${ENABLE_EXTRA_INSTRUMENTATION:-0}"
+COMMON_INSTRUMENT_USES="undefined_behavior_sanitizer,coverage,reach_instrument"
+if [ "${ENABLE_EXTRA_INSTRUMENTATION}" = "1" ]; then
+    COMMON_INSTRUMENT_USES+=",systematic_testing,runtimestats,runtimestats_messages"
+fi
 ASAN_EXTRA_USES="address_sanitizer,pool_memalign"
+KNOWN_USES=""
 
 scan_cmake_capabilities() {
     ui_label "Scanning CMake Build Options"
 
-    local known_uses
-    known_uses=$(awk '/set\(_pony_known_uses/,/\)/' cmake/PonyUses.cmake | grep -oE '[a-z0-9_]+' | grep -vE '^(set|_pony_known_uses)$' || true)
+    KNOWN_USES=$(awk '/set\(_pony_known_uses/,/\)/' cmake/PonyUses.cmake | grep -oE '[a-z0-9_]+' | grep -vE '^(set|_pony_known_uses)$' || true)
 
     local test_suites_count
     test_suites_count=$(find cmake -maxdepth 1 -name 'Test*.cmake' 2>/dev/null | wc -l | tr -d ' ')
 
-    if [ -z "${known_uses}" ]; then
+    if [ -z "${KNOWN_USES}" ]; then
         printf ' %s %s\n' "$(ui_warning)" "Using fallback options"
         return 0
     fi
@@ -928,15 +935,21 @@ scan_cmake_capabilities() {
     local desired_common=(
         "undefined_behavior_sanitizer"
         "coverage"
-        "systematic_testing"
-        "runtimestats"
-        "runtimestats_messages"
         "reach_instrument"
     )
 
+    # Opt-in only: disables ASIO thread (breaks sockets/timers/stdin)
+    if [ "${ENABLE_EXTRA_INSTRUMENTATION}" = "1" ]; then
+        desired_common+=(
+            "systematic_testing"
+            "runtimestats"
+            "runtimestats_messages"
+        )
+    fi
+
     local active_common=()
     for opt in "${desired_common[@]}"; do
-        if printf "%s\n" "${known_uses}" | grep -qx "${opt}"; then
+        if printf "%s\n" "${KNOWN_USES}" | grep -qx "${opt}"; then
             active_common+=("${opt}")
         fi
     done
@@ -947,7 +960,7 @@ scan_cmake_capabilities() {
 
     ASAN_EXTRA_USES="address_sanitizer"
     local total_active=$(( ${#active_common[@]} + 2 ))
-    if printf "%s\n" "${known_uses}" | grep -qx "pool_memalign"; then
+    if printf "%s\n" "${KNOWN_USES}" | grep -qx "pool_memalign"; then
         ASAN_EXTRA_USES="address_sanitizer,pool_memalign"
         total_active=$(( total_active + 1 ))
     fi
@@ -1006,13 +1019,6 @@ configure_variant() {
         "${CONFIG_CMAKE_ARGS[@]}" "${CCACHE_CMAKE_ARGS[@]}" "$@"
 }
 
-# Read a single cached CMake entry (string or internal).
-cache_entry() {
-    local dir="$1"
-    local key="$2"
-    sed -n "s/^${key}:[A-Za-z0-9_]*=//p" "${dir}/CMakeCache.txt" 2>/dev/null | head -n 1
-}
-
 # Filled by resolve_targets(). Empty means "build the default ALL target".
 BUILD_TARGETS=()
 CORE_TARGETS=()
@@ -1020,6 +1026,7 @@ TOOL_TARGETS=()
 INSTALL_REQUIRED_TARGETS=(
     "ponyc"
     "ponylink"
+    "ponyc-compiler"
     "tools.pony-lsp"
     "tools.pony-lint"
     "tools.pony-doc"
@@ -1051,7 +1058,7 @@ resolve_targets() {
         fi
     done
 
-    CORE_TARGETS=( "ponyc" "ponylink" )
+    CORE_TARGETS=( "ponyc" "ponylink" "ponyc-compiler" )
     for target in "${INSTALL_OPTIONAL_TARGETS[@]}"; do
         if target_in_help "${target}" "${help_text}"; then
             CORE_TARGETS+=("${target}")
@@ -1088,7 +1095,7 @@ prompt_build_selection() {
     }
 
     print_section "Select Toolchains to Build"
-    printf '   %s1%s  %sFull Suite%s  %s(ponyc-asan + ponyc-tsan + ponyc + 6 tools)%s  %s[default]%s\n' \
+    printf '   %s1%s  %sFull Suite%s  %s(ponyc-asan + ponyc-tsan + ponyc + tools)%s  %s[default]%s\n' \
         "${C_GREEN}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}" "${C_GRAY}" "${C_RESET}" "${C_DIM}" "${C_RESET}"
     printf '   %s2%s  %sCustom Selection%s  %s(choose individual toolchains & instrumentation)%s\n' \
         "${C_CYAN}${C_BOLD}" "${C_RESET}" "${C_BOLD}" "${C_RESET}" "${C_GRAY}" "${C_RESET}"
@@ -1118,16 +1125,19 @@ prompt_build_selection() {
 
     if [ "${BUILD_ASAN}" -eq 1 ] || [ "${BUILD_TSAN}" -eq 1 ]; then
         print_section "Select Instrumentation Options for Sanitizer Builds"
-        local available_opts=(
+        local default_opts=(
             "undefined_behavior_sanitizer"
             "coverage"
+            "reach_instrument"
+        )
+        local opt_in_opts=(
             "systematic_testing"
             "runtimestats"
             "runtimestats_messages"
-            "reach_instrument"
         )
         local selected_opts=()
-        for opt in "${available_opts[@]}"; do
+
+        for opt in "${default_opts[@]}"; do
             if printf "%s\n" "${COMMON_INSTRUMENT_USES}" | tr ',' '\n' | grep -qx "${opt}"; then
                 printf '     %s•%s Enable %-30s %s[%sY%s/n]%s ' \
                     "${C_TEAL}" "${C_RESET}" "${opt}" \
@@ -1138,6 +1148,20 @@ prompt_build_selection() {
                 fi
             fi
         done
+
+        for opt in "${opt_in_opts[@]}"; do
+            if printf "%s\n" "${KNOWN_USES}" | grep -qx "${opt}" || \
+               printf "%s\n" "${COMMON_INSTRUMENT_USES}" | tr ',' '\n' | grep -qx "${opt}"; then
+                printf '     %s•%s Enable %-30s %s(disables ASIO) [y/%sN%s]%s ' \
+                    "${C_TEAL}" "${C_RESET}" "${opt}" \
+                    "${C_DIM}" "${C_YELLOW}${C_BOLD}" "${C_DIM}" "${C_RESET}"
+                read -r ans
+                if [[ "${ans}" =~ ^[Yy]$ ]]; then
+                    selected_opts+=("${opt}")
+                fi
+            fi
+        done
+
         local IFS=","
         COMMON_INSTRUMENT_USES="${selected_opts[*]}"
         unset IFS
@@ -1223,28 +1247,18 @@ fi
 # ==============================================================================
 # 8. [3/13 - 5/13] BUILD 1: ponyc-asan (ASan + pool_memalign + UBSan + Instrumentation)
 # ==============================================================================
-# INSTALL PREREQUISITES (ponyc 0.78.x):
+# INSTALL PREREQUISITES (ponyc 0.78.x+):
 # CMakeLists.txt has an unconditional
-#     install(TARGETS ponyc ponylink ...)
+#     install(TARGETS ponyc ponylink ponyc-compiler ...)
 #     install(PROGRAMS <out>/pony-lsp ... <out>/pony-mutate ...)
-# `ponylink` is a real target and the six tools are custom targets built under
-# ALL. A `--target ponyc` build leaves them missing and `cmake --install` aborts
-# with: file INSTALL cannot find ".../ponylink". The build steps below
-# therefore always produce that install set (and, when BUILD_ONLY_INSTALL is
-# on, skip the unit-test/benchmark executables that are also under ALL).
+# `ponylink` and `ponyc-compiler` are real targets and the six tools are custom
+# targets built under ALL. A `--target ponyc` build leaves them missing and
+# `cmake --install` aborts with: file INSTALL cannot find ".../ponylink". The
+# build steps below therefore always produce that install set (and, when
+# BUILD_ONLY_INSTALL is on, skip the unit-test/benchmark executables that are
+# also under ALL).
 if [ "${SUPPORTS_SANITIZERS}" -eq 1 ] && [ "${BUILD_ASAN}" -eq 1 ]; then
-    ASAN_USES="${ASAN_EXTRA_USES},${COMMON_INSTRUMENT_USES}"
-    # Makefiles do not track compile-flag changes, so wipe a Makefile-configured
-    # dir if the instrumentation selection changed since the last run.
-    if [ -f "${BUILD_DIR_ASAN}/CMakeCache.txt" ]; then
-        _cached_uses="$(cache_entry "${BUILD_DIR_ASAN}" PONY_USES)"
-        _cached_gen="$(cache_entry "${BUILD_DIR_ASAN}" CMAKE_GENERATOR)"
-        if [ -n "${_cached_uses}" ] && [ "${_cached_uses}" != "${ASAN_USES}" ] \
-           && [ "${_cached_gen}" = "Unix Makefiles" ]; then
-            printf 'Instrumentation changed; clearing %s (Makefile generator).\n' "${BUILD_DIR_ASAN}"
-            rm -rf "${BUILD_DIR_ASAN}"
-        fi
-    fi
+    ASAN_USES="${ASAN_EXTRA_USES}${COMMON_INSTRUMENT_USES:+,${COMMON_INSTRUMENT_USES}}"
 
     run_with_progress "[3/13] Configuring ponyc-asan" \
         configure_variant "${BUILD_DIR_ASAN}" \
@@ -1280,16 +1294,7 @@ fi
 # 9. [6/13 - 8/13] BUILD 2: ponyc-tsan (TSan + UBSan + Instrumentation)
 # ==============================================================================
 if [ "${SUPPORTS_SANITIZERS}" -eq 1 ] && [ "${BUILD_TSAN}" -eq 1 ]; then
-    TSAN_USES="thread_sanitizer,${COMMON_INSTRUMENT_USES}"
-    if [ -f "${BUILD_DIR_TSAN}/CMakeCache.txt" ]; then
-        _cached_uses="$(cache_entry "${BUILD_DIR_TSAN}" PONY_USES)"
-        _cached_gen="$(cache_entry "${BUILD_DIR_TSAN}" CMAKE_GENERATOR)"
-        if [ -n "${_cached_uses}" ] && [ "${_cached_uses}" != "${TSAN_USES}" ] \
-           && [ "${_cached_gen}" = "Unix Makefiles" ]; then
-            printf 'Instrumentation changed; clearing %s (Makefile generator).\n' "${BUILD_DIR_TSAN}"
-            rm -rf "${BUILD_DIR_TSAN}"
-        fi
-    fi
+    TSAN_USES="thread_sanitizer${COMMON_INSTRUMENT_USES:+,${COMMON_INSTRUMENT_USES}}"
 
     run_with_progress "[6/13] Configuring ponyc-tsan" \
         configure_variant "${BUILD_DIR_TSAN}" \
@@ -1313,7 +1318,7 @@ if [ "${SUPPORTS_SANITIZERS}" -eq 1 ] && [ "${BUILD_TSAN}" -eq 1 ]; then
 
     cleanup_previous_install "ponyc-tsan" "ponyc-tsan"
     run_with_progress "[8/13] Installing ponyc-tsan" \
-        bash -c "${SUDO} cmake --install '${BUILD_DIR_TSAN}' --prefix '${PREFIX_BASE}/ponyc-tsan' && [ -n '${BIN_DIR}' ] && ${SUDO} ln -sf '${PREFIX_BASE}/ponyc-tsan/bin/ponyc' '${BIN_DIR}/ponyc-tsan'"
+        bash -c "${SUDO} cmake --install '${BUILD_DIR_TSAN}' --prefix '${PREFIX_BASE}/ponyc-tsan' && [ -n '${BIN_DIR}' ] && ${SUDO} mkdir -p '${BIN_DIR}' && ${SUDO} ln -sf '${PREFIX_BASE}/ponyc-tsan/bin/ponyc' '${BIN_DIR}/ponyc-tsan'"
 elif [ "${SUPPORTS_SANITIZERS}" -eq 0 ]; then
     print_skipped "[6/13 - 8/13] ponyc-tsan" "Sanitizers unsupported on ${OS_NAME}"
 else
@@ -1326,7 +1331,7 @@ fi
 if [ "${BUILD_RELEASE}" -eq 1 ]; then
     RELEASE_BUILD_DIR="${BUILD_DIR_RELEASE}"
     if [ -f "${BUILD_DIR_RELEASE}/CMakeCache.txt" ] \
-       && [ -n "$(cache_entry "${BUILD_DIR_RELEASE}" PONY_USES)" ]; then
+       && [ -n "$(sed -n 's/^PONY_USES:[A-Za-z0-9_]*=//p' "${BUILD_DIR_RELEASE}/CMakeCache.txt" 2>/dev/null | head -n 1)" ]; then
         # The conventional preset dir still holds a sanitizer configuration
         # (e.g. an interrupted colour-script run). Do not mix object files;
         # use a pro-owned release dir instead.
@@ -1334,7 +1339,7 @@ if [ "${BUILD_RELEASE}" -eq 1 ]; then
         printf 'Existing %s holds a sanitizer build; using %s for release.\n' \
             "${BUILD_DIR_RELEASE}" "${RELEASE_BUILD_DIR}"
         if [ -f "${RELEASE_BUILD_DIR}/CMakeCache.txt" ] \
-           && [ -n "$(cache_entry "${RELEASE_BUILD_DIR}" PONY_USES)" ]; then
+           && [ -n "$(sed -n 's/^PONY_USES:[A-Za-z0-9_]*=//p' "${RELEASE_BUILD_DIR}/CMakeCache.txt" 2>/dev/null | head -n 1)" ]; then
             rm -rf "${RELEASE_BUILD_DIR}"
         fi
     fi
@@ -1365,12 +1370,12 @@ if [ "${BUILD_RELEASE}" -eq 1 ]; then
             cmake --build "${RELEASE_BUILD_DIR}" "${release_core_args[@]}" --parallel "${JOBS}"
 
     if [ "${#release_tool_args[@]}" -gt 0 ]; then
-        run_with_progress "[11/13] Compiling self-hosted tools (6)" \
+        run_with_progress "[11/13] Compiling pony-lsp/lint/doc" \
             env "${RELEASE_BUILD_ENV[@]}" \
                 cmake --build "${RELEASE_BUILD_DIR}" "${release_tool_args[@]}" --parallel "${JOBS}"
     else
-        print_completed "[11/13] Compiling self-hosted tools (6)" "built with ALL"
-        record_stage "[11/13] Compiling self-hosted tools (6)" "OK" "0s"
+        print_completed "[11/13] Compiling pony-lsp/lint/doc" "built with ALL"
+        record_stage "[11/13] Compiling pony-lsp/lint/doc" "OK" "0s"
     fi
 
     if [ "${RUN_TESTS}" = "1" ]; then
@@ -1379,13 +1384,13 @@ if [ "${BUILD_RELEASE}" -eq 1 ]; then
                 ctest --test-dir "${RELEASE_BUILD_DIR}" -L ci-core --output-on-failure
     fi
 
-    cleanup_previous_install "ponyc" "ponyc" "pony-lsp" "pony-lint" "pony-doc" "pony-dep" "pony-agent-server" "pony-mutate"
+    cleanup_previous_install "ponyc" "ponyc" "pony-lsp" "pony-lint" "pony-doc"
     run_with_progress "[12/13] Installing ponyc & tools" \
         ${SUDO} cmake --install "${RELEASE_BUILD_DIR}" --prefix "${PREFIX_BASE}/ponyc"
 
     if [ -n "${BIN_DIR}" ]; then
         run_with_progress "[13/13] Symlinking binaries" \
-            bash -c "${SUDO} mkdir -p '${BIN_DIR}' && for tool in ponyc pony-lsp pony-lint pony-doc pony-dep pony-agent-server pony-mutate; do if [ -x '${PREFIX_BASE}/ponyc/bin/'\"\${tool}\" ]; then ${SUDO} ln -sf '${PREFIX_BASE}/ponyc/bin/'\"\${tool}\" '${BIN_DIR}/'\"\${tool}\"; fi; done"
+            bash -c "${SUDO} mkdir -p '${BIN_DIR}' && for tool in ponyc pony-lsp pony-lint pony-doc; do if [ -x '${PREFIX_BASE}/ponyc/bin/'\"\${tool}\" ]; then ${SUDO} ln -sf '${PREFIX_BASE}/ponyc/bin/'\"\${tool}\" '${BIN_DIR}/'\"\${tool}\"; fi; done"
     else
         print_skipped "[13/13] Symlinking binaries" "BIN_DIR is empty"
     fi
