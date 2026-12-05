@@ -15,7 +15,7 @@ wall-clock time — especially on re-runs.
 Updated following code review from the `ponylang` maintainers and upstream `ponyc` issues ([`ponyc#7127`]([https://github.com](https://github.com/ponylang/ponyc/issues/7127)) and [`ponyc#7128`]([https://github.com](https://github.com/ponylang/ponyc/issues/7128))):
 
 - **ASIO-Safe Sanitizer Defaults:** `systematic_testing`, `runtimestats`, and `runtimestats_messages` are now **opt-in** (`ENABLE_EXTRA_INSTRUMENTATION=1` or `[y/N]` in Custom Selection). Enabling `systematic_testing` disables the Pony runtime's ASIO thread (breaking sockets, timers, signals, and `stdin`), so `ponyc-asan` and `ponyc-tsan` now default to pure sanitizers, UBSan, coverage, and reach instrumentation to keep networked applications working out of the box.
-- **Explicit `ponyc-compiler` Install Target ([`ponyc#6749`](https://github.com)):** Added `ponyc-compiler` to `INSTALL_REQUIRED_TARGETS` and `CORE_TARGETS` so selective `--target` builds stay aligned with upstream `CMakeLists.txt` install rules.
+- **Explicit `ponyc-compiler` Install Target ([`ponyc#6749`]([https://github.com](https://github.com/ponylang/ponyc/pull/6749))):** Added `ponyc-compiler` to `INSTALL_REQUIRED_TARGETS` and `CORE_TARGETS` so selective `--target` builds stay aligned with upstream `CMakeLists.txt` install rules.
 - **True Incremental Rebuilds:** Removed the `Unix Makefiles` build-directory wipe workaround when instrumentation flags change—CMake tracks per-target compile flags automatically and recompiles only affected objects.
 
 ## Features
