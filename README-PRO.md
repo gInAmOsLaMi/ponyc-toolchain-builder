@@ -76,7 +76,7 @@ The install rules also install `pony-dep`, `pony-agent-server`, and
    existing clone):
 
    ```bash
-   git clone --recurse-submodules https://github.com
+   git clone --recurse-submodules https://github.com/ponylang/ponyc.git
    cd ponyc
 
    # existing clone only:
