@@ -376,19 +376,23 @@ if [ "${RUN_TESTS}" = "1" ] && [ -x ".ci-scripts/test-debugger.sh" ]; then
     fi
 fi
 
-COMMON_INSTRUMENT_USES="undefined_behavior_sanitizer,coverage,systematic_testing,runtimestats,runtimestats_messages,reach_instrument"
+ENABLE_EXTRA_INSTRUMENTATION="${ENABLE_EXTRA_INSTRUMENTATION:-0}"
+COMMON_INSTRUMENT_USES="undefined_behavior_sanitizer,coverage,reach_instrument"
+if [ "${ENABLE_EXTRA_INSTRUMENTATION}" = "1" ]; then
+    COMMON_INSTRUMENT_USES+=",systematic_testing,runtimestats,runtimestats_messages"
+fi
 ASAN_EXTRA_USES="address_sanitizer,pool_memalign"
+KNOWN_USES=""
 
 scan_cmake_capabilities() {
     printf "%-38s " "Scanning CMake Build Options"
 
-    local known_uses
-    known_uses=$(awk '/set\(_pony_known_uses/,/\)/' cmake/PonyUses.cmake | grep -oE '[a-z0-9_]+' | grep -vE '^(set|_pony_known_uses)$' || true)
+    KNOWN_USES=$(awk '/set\(_pony_known_uses/,/\)/' cmake/PonyUses.cmake | grep -oE '[a-z0-9_]+' | grep -vE '^(set|_pony_known_uses)$' || true)
 
     local test_suites_count
     test_suites_count=$(find cmake -maxdepth 1 -name 'Test*.cmake' 2>/dev/null | wc -l | tr -d ' ')
 
-    if [ -z "${known_uses}" ]; then
+    if [ -z "${KNOWN_USES}" ]; then
         printf "[WARNING] -> Using fallback options\n"
         return 0
     fi
@@ -396,15 +400,21 @@ scan_cmake_capabilities() {
     local desired_common=(
         "undefined_behavior_sanitizer"
         "coverage"
-        "systematic_testing"
-        "runtimestats"
-        "runtimestats_messages"
         "reach_instrument"
     )
 
+    # Opt-in only: disables ASIO thread (breaks sockets/timers/stdin)
+    if [ "${ENABLE_EXTRA_INSTRUMENTATION}" = "1" ]; then
+        desired_common+=(
+            "systematic_testing"
+            "runtimestats"
+            "runtimestats_messages"
+        )
+    fi
+
     local active_common=()
     for opt in "${desired_common[@]}"; do
-        if printf "%s\n" "${known_uses}" | grep -qx "${opt}"; then
+        if printf "%s\n" "${KNOWN_USES}" | grep -qx "${opt}"; then
             active_common+=("${opt}")
         fi
     done
@@ -415,7 +425,7 @@ scan_cmake_capabilities() {
 
     ASAN_EXTRA_USES="address_sanitizer"
     local total_active=$(( ${#active_common[@]} + 2 ))
-    if printf "%s\n" "${known_uses}" | grep -qx "pool_memalign"; then
+    if printf "%s\n" "${KNOWN_USES}" | grep -qx "pool_memalign"; then
         ASAN_EXTRA_USES="address_sanitizer,pool_memalign"
         total_active=$(( total_active + 1 ))
     fi
@@ -475,16 +485,19 @@ prompt_build_selection() {
 
     if [ "${BUILD_ASAN}" -eq 1 ] || [ "${BUILD_TSAN}" -eq 1 ]; then
         printf "\n--- Select Instrumentation Options for Sanitizer Builds ---\n"
-        local available_opts=(
+        local default_opts=(
             "undefined_behavior_sanitizer"
             "coverage"
+            "reach_instrument"
+        )
+        local opt_in_opts=(
             "systematic_testing"
             "runtimestats"
             "runtimestats_messages"
-            "reach_instrument"
         )
         local selected_opts=()
-        for opt in "${available_opts[@]}"; do
+
+        for opt in "${default_opts[@]}"; do
             if printf "%s\n" "${COMMON_INSTRUMENT_USES}" | tr ',' '\n' | grep -qx "${opt}"; then
                 printf "  Enable %-30s [Y/n]: " "${opt}?"
                 read -r ans
@@ -493,6 +506,18 @@ prompt_build_selection() {
                 fi
             fi
         done
+
+        for opt in "${opt_in_opts[@]}"; do
+            if printf "%s\n" "${KNOWN_USES}" | grep -qx "${opt}" || \
+               printf "%s\n" "${COMMON_INSTRUMENT_USES}" | tr ',' '\n' | grep -qx "${opt}"; then
+                printf "  Enable %-30s (disables ASIO) [y/N]: " "${opt}?"
+                read -r ans
+                if [[ "${ans}" =~ ^[Yy]$ ]]; then
+                    selected_opts+=("${opt}")
+                fi
+            fi
+        done
+
         local IFS=","
         COMMON_INSTRUMENT_USES="${selected_opts[*]}"
         unset IFS
@@ -501,6 +526,7 @@ prompt_build_selection() {
 }
 
 prompt_build_selection
+
 
 # ==============================================================================
 # 7. [1/13 - 2/13] VENDORED LLVM & SUPPORT LIBRARIES (ONE-TIME)
@@ -528,14 +554,14 @@ fi
 # ==============================================================================
 # 8. [3/13 - 5/13] BUILD 1: ponyc-asan (ASan + pool_memalign + UBSan + Instrumentation)
 # ==============================================================================
-# INSTALL PREREQUISITES (ponyc 0.78.x):
+# INSTALL PREREQUISITES (ponyc 0.78.x+):
 # CMakeLists.txt has an unconditional
-#     install(TARGETS ponyc ponylink ...)
+#     install(TARGETS ponyc ponylink ponyc-compiler ...)
 #     install(PROGRAMS <out>/pony-lsp <out>/pony-lint <out>/pony-doc
 #                       <out>/pony-dep <out>/pony-agent-server <out>/pony-mutate ...)
-# `ponylink` is a real target and the six tools are custom targets built under
-# ALL. Restricting a build to `--target ponyc` hence leaves them missing and
-# `cmake --install` aborts with:
+# `ponylink` and `ponyc-compiler` are real targets and the six tools are custom
+# targets built under ALL. Restricting a build to `--target ponyc` hence leaves
+# them missing and `cmake --install` aborts with:
 #   file INSTALL cannot find ".../ponylink": No such file or directory.
 # Every build that is later installed must therefore end with the default (ALL)
 # target built -- that is what the compile steps below do. Do not add
@@ -545,7 +571,7 @@ if [ "${SUPPORTS_SANITIZERS}" -eq 1 ] && [ "${BUILD_ASAN}" -eq 1 ]; then
     run_with_progress "[3/13] Configuring ponyc-asan" \
         cmake --preset "${ACTIVE_PRESET}" "${CONFIG_CMAKE_ARGS[@]}" \
             -DPONY_USE_LTO=OFF \
-            -DPONY_USES="${ASAN_EXTRA_USES},${COMMON_INSTRUMENT_USES}"
+            -DPONY_USES="${ASAN_EXTRA_USES}${COMMON_INSTRUMENT_USES:+,${COMMON_INSTRUMENT_USES}}"
 
     run_with_progress "[4/13] Compiling ponyc-asan (+ tools)" \
         env ASAN_OPTIONS="${ASAN_BUILD_ENV}" cmake --build "${BUILD_DIR}" --parallel "${JOBS}"
@@ -573,7 +599,7 @@ if [ "${SUPPORTS_SANITIZERS}" -eq 1 ] && [ "${BUILD_TSAN}" -eq 1 ]; then
     run_with_progress "[6/13] Configuring ponyc-tsan" \
         cmake --preset "${ACTIVE_PRESET}" "${CONFIG_CMAKE_ARGS[@]}" \
             -DPONY_USE_LTO=OFF \
-            -DPONY_USES="thread_sanitizer,${COMMON_INSTRUMENT_USES}"
+            -DPONY_USES="thread_sanitizer${COMMON_INSTRUMENT_USES:+,${COMMON_INSTRUMENT_USES}}"
 
     run_with_progress "[7/13] Compiling ponyc-tsan (+ tools)" \
         cmake --build "${BUILD_DIR}" --parallel "${JOBS}"
@@ -586,7 +612,7 @@ if [ "${SUPPORTS_SANITIZERS}" -eq 1 ] && [ "${BUILD_TSAN}" -eq 1 ]; then
 
     cleanup_previous_install "ponyc-tsan" "ponyc-tsan"
     run_with_progress "[8/13] Installing ponyc-tsan" \
-        bash -c "${SUDO} cmake --install '${BUILD_DIR}' --prefix '${PREFIX_BASE}/ponyc-tsan' && [ -n '${BIN_DIR}' ] && ${SUDO} ln -sf '${PREFIX_BASE}/ponyc-tsan/bin/ponyc' '${BIN_DIR}/ponyc-tsan'"
+        bash -c "${SUDO} cmake --install '${BUILD_DIR}' --prefix '${PREFIX_BASE}/ponyc-tsan' && [ -n '${BIN_DIR}' ] && ${SUDO} mkdir -p '${BIN_DIR}' && ${SUDO} ln -sf '${PREFIX_BASE}/ponyc-tsan/bin/ponyc' '${BIN_DIR}/ponyc-tsan'"
 elif [ "${SUPPORTS_SANITIZERS}" -eq 0 ]; then
     printf "%-38s [SKIPPED] -> Sanitizers unsupported on %s\n" "[6/13 - 8/13] ponyc-tsan" "${OS_NAME}"
 else
@@ -610,7 +636,7 @@ if [ "${BUILD_RELEASE}" -eq 1 ]; then
         cmake --preset "${ACTIVE_PRESET}" "${CONFIG_CMAKE_ARGS[@]}" "${RELEASE_LTO_ARGS[@]}"
 
     run_with_progress "[10/13] Compiling ponyc (Release)" \
-        cmake --build "${BUILD_DIR}" --target ponyc ponylink --parallel "${JOBS}"
+        cmake --build "${BUILD_DIR}" --target ponyc ponylink ponyc-compiler --parallel "${JOBS}"
 
     # Tools are custom ALL targets: this both compiles them (with thin LTO when
     # enabled) and guarantees every file the install rules need exists.
