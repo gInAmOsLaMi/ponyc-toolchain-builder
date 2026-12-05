@@ -4,10 +4,10 @@ A cross-platform POSIX build script that compiles and installs three side-by-sid
 
 ## What's New & Upstream Alignment
 
-Updated following code review from the `ponylang` maintainers and upstream `ponyc` issues ([`ponyc#7127`](https://github.com) and [`ponyc#7128`](https://github.com)):
+Updated following code review from the `ponylang` maintainers and upstream `ponyc` issues ([`ponyc#7127`]([https://github.com](https://github.com/ponylang/ponyc/issues/7127)) and [`ponyc#7128`]([https://github.com](https://github.com/ponylang/ponyc/issues/7128))):
 
 - **ASIO-Safe Sanitizer Defaults:** `systematic_testing`, `runtimestats`, and `runtimestats_messages` are now **opt-in** (`ENABLE_EXTRA_INSTRUMENTATION=1` or `[y/N]` in Custom Selection). Enabling `systematic_testing` disables the Pony runtime's ASIO thread (breaking sockets, timers, signals, and `stdin`), so `ponyc-asan` and `ponyc-tsan` now default to pure sanitizers, UBSan, coverage, and reach instrumentation so networked applications work out of the box.
-- **Explicit `ponyc-compiler` Install Rules ([`ponyc#6749`](https://github.com)):** Updated documentation and install-target notes to reflect `ponyc`'s unconditional installation of `ponylink`, `ponyc-compiler`, and the six self-hosted tools.
+- **Explicit `ponyc-compiler` Install Rules ([`ponyc#6749`]([https://github.com](https://github.com/ponylang/ponyc/pull/6749))):** Updated documentation and install-target notes to reflect `ponyc`'s unconditional installation of `ponylink`, `ponyc-compiler`, and the six self-hosted tools.
 
 ## Features
 
@@ -32,14 +32,14 @@ Updated following code review from the `ponylang` maintainers and upstream `pony
 
 1. **Clone the repository with submodules:**
    ```bash
-   git clone --recurse-submodules https://github.com
+   git clone --recurse-submodules https://github.com/ponylang/ponyc.git
    cd ponyc
    ```
    *(If cloned without submodules, run `git submodule update --init --recursive` inside the directory.)*
 
 2. **Download and run the script:**
    ```bash
-   curl -fsSL https://githubusercontent.com -o build-ponyc-suite.sh
+   curl -fsSL https://github.com/gInAmOsLaMi/ponyc-toolchain-builder/blob/6383233b6726a2b1bdddca0566c71e1aeba90cac/build-ponyc-suite.sh -o build-ponyc-suite.sh
    chmod +x build-ponyc-suite.sh
    ./build-ponyc-suite.sh
    ```
@@ -71,4 +71,4 @@ RUN_TESTS=1 JOBS=4 ./build-ponyc-suite.sh
 ```
 
 ## Acknowledgments
-Built for the [Pony programming language](https://ponylang.io) and [`ponylang/ponyc`](https://github.com). Build flags and platform presets derive from official [Building `ponyc` from Source](https://ponylang.io) and [Custom `ponyc` Builds](https://ponylang.io) documentation. Special thanks to the Pony Developers & Contributors.
+Built for the [Pony programming language](https://ponylang.io) and [`ponylang/ponyc`](https://github.com/ponylang/ponyc). Build flags and platform presets derive from official [Building `ponyc` from Source](https://ponylang.io) and [Custom `ponyc` Builds](https://ponylang.io) documentation. Special thanks to the Pony Developers & Contributors.
